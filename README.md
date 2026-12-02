@@ -1,94 +1,69 @@
 # 银通缺陷系统 · magpie 插件
 
-把北京银通先达内部管理系统（缺陷系统）接进 magpie，所有 agent 共用。查项目、缺陷、需求；改状态、记日志都带**强制确认链**，AI 绕不过去。
+把内部管理系统（缺陷系统）接进 magpie，所有 agent 共用。查项目、缺陷、需求；改状态、记日志都带**强制确认链**：AI 必须先给你看预览、你点头才真正写入。
 
-## 安装（同事）
+## 安装（3 步）
 
-```bash
-magpie plugin add github:GZYY003348/ytxd-defects-mcp
-```
+前提：电脑上装了 magpie。
 
-私有仓库，需要先被加为协作者（仓库 Settings › Collaborators）。
+1. **装插件**（已开 magpie GitHub 同步的电脑跳过这步，插件会自动到位）：
 
-装完到 **magpie › 设置 › 插件 › ytxd-defects** 填：
+   ```
+   magpie plugin add github:GZYY003348/ytxd-defects-mcp
+   ```
 
-| 项 | 说明 |
+   私有仓库需先被加为协作者；也可以从压缩包本地装：`magpie plugin add "解压后的路径"`。
+
+2. **填账号密码**：magpie › 设置 › 插件 › ytxd-defects，填「账号」（登录姓名）和「密码」，保存。用的是你自己的缺陷系统账号，权限和日志署名都是你本人。
+
+3. **验证**：
+
+   ```
+   magpie tool ytxd-defects-mcp_get_system_info --includeProjectBreakdown false
+   ```
+
+   返回 `authenticated: true` 即成功。若报「未配置访问凭据」，彻底退出 magpie（托盘右键退出，不是关窗口）再打开。
+
+装完 magpie 会自动生成 `ytxd-defects-mcp` 的 Library 条目，在 Library 里勾给要用的 agent（Claude Code、Codex、DSH 等），重启会话即可。地址默认内网 `192.1.1.176`，连不上自动切公网 `82.156.0.139`，不用配。
+
+## 使用：对 agent 说人话
+
+不用记工具名和状态码，直接说：
+
+| 你说 | agent 做 |
 |---|---|
-| 账号 | 内部系统登录名（姓名） |
-| 密码 | 登录密码 |
+| 「我名下有哪些没处理的缺陷？」 | 查列表给你 |
+| 「处理 BUG2026120087」 | 展示原题 → 改代码 → 问你测试/验证 → 预览确认后改状态、记日志 |
+| 「把 12190 转给某某，记一笔工时 30 分钟」 | 先给预览，你确认才执行 |
 
-填了账号密码就自动登录，token 缓存 12 小时、过期自动重登。地址默认内网 `192.1.1.176`，连不上自动切公网 `82.156.0.139`，不用改。
+写操作（改状态、记日志、改字段）都有 `confirmed` 拦截：不带确认只返回「将要改什么」的预览，AI 绕不过去。
 
-## 工具
+<details>
+<summary>工具清单（11 个）</summary>
 
-**只读**
+**只读**：`list_projects` 项目 / `list_workitems` 查缺陷需求任务（type: 02 缺陷 03 需求 01 任务）/ `get_workitem` 快速看一条 / `show_workitem` 处理第一步·完整呈现 / `list_users` 人员 / `list_statuses` 码表 / `download_attachment` 附件 / `get_system_info` 连接状态
 
-| 工具 | 作用 |
-|---|---|
-| `list_projects` | 全部合同项目 |
-| `list_workitems` | 查缺陷/需求/任务（`type`: 02 缺陷 03 需求 01 任务） |
-| `get_workitem` | 快速看一条 |
-| `list_users` | 人员字典 |
-| `list_statuses` | 状态/处理结果/严重程度码表 |
-| `download_attachment` | 下载附件（返回 base64） |
-| `get_system_info` | 连接状态与数据概览 |
+**写（带确认）**：`add_workitem_log` 记日志（文字+图片+工时）/ `update_workitem_status` 改状态·关闭缺陷 / `update_workitem` 改优先级等字段
 
-**写（带确认）**
+</details>
 
-| 工具 | 作用 |
-|---|---|
-| `show_workitem` | **处理缺陷的第一步**：标题、描述、附件、处理日志完整呈现 |
-| `add_workitem_log` | 追加日志：文字 + 图片 + 工时 |
-| `update_workitem_status` | 改状态/处理结果（对应页面「修改状态」弹窗） |
-| `update_workitem` | 改优先级、严重程度、期望时间等 |
+## 多台电脑
 
-### 确认链是怎么强制的
+开了同一 magpie GitHub 同步的电脑，插件和 Library 设置自动到位，**每台只需填一次自己的账号密码**（凭据存本机，不随同步走）。
 
-三个写工具都有 `confirmed` 参数，**默认 false**：
+## 常见问题
 
-- 不传 → **不执行**，返回"将要改什么"的预览
-- 传 `true` → 才真正写入
+- **填了密码还报「未配置访问凭据」**：彻底退出 magpie 再开；任务管理器里若有残留 magpie.exe 进程，全部结束后再启动。
+- **命令行填凭据**（cmd）：注意 cmd 不认单引号——
 
-这是工具层的拦截，AI 没法绕过。它必须先把预览给你看、你点头，才能带 `confirmed: true` 再调一次。
+  ```bat
+  magpie plugin options ytxd-defects-mcp "{\"username\":\"你的登录名\",\"password\":\"你的密码\"}"
+  ```
 
-### 工作流（写在 `show_workitem` 的描述里，AI 每次都看到）
-
-```
-1. show_workitem(id)  → 原题呈现给你
-2. 改代码
-3. 一次性问：「需要我跑测试吗？」「需要我验证测试结果吗？」
-   ├ 都要   → 跑测试 → 验证 → 这两步不再问
-   ├ 只要测试 → 跑测试 → 再问「要验证吗？」
-   ├ 只要验证 → 先回头确认「测试还跑吗？」→ 按答执行 → 再验证
-   └ 都不要  → 直接进第 4 步
-4. 问：「按什么状态关闭？」并给建议，由你定
-5. 你确认 → update_workitem_status(confirmed: false) 拿预览 → 给你看 → confirmed: true 执行
-6. 问：「要不要在日志里记一笔？」
-```
-
-## 接口备忘（实测）
-
-| 操作 | 接口 | 备注 |
-|---|---|---|
-| 登录 | `POST /signin_vue` | `username` + `userpwd`；token 在响应**顶层** |
-| 列表 | `POST {模块}/{视图}/GetList` | `page/rows/listview` + `search*` |
-| 详情 | `POST /Task/Task/View_PC` | 不含状态字段 |
-| 编辑表单 | `GET /Task/Task/Edit_PC?id=` | 字段名小写 camelCase |
-| 保存 | `POST /Task/Task/Save` | **必须 multipart**；只认 Edit_PC 里的字段 |
-| 改状态 | `POST /Task/Task_Log/Save` + `taskstatus` | 就是页面「修改状态」弹窗；自动写日志 |
-| 记日志 | `POST /Task/Task_Log/Save` | 要显式传 `submittime/submitman` |
-| 上传 | `POST /Common/UpFile` | 字段 `files` + `isimage=true`；返回 `data[0].url`，拼 `/nbglxt/file` |
-| 日志列表 | `POST /Task/Task_Log/GetList` | **忽略所有筛选参数**，只能按 id 倒序翻页找 |
-
-**坑**：
-- `SubmitCheck` 是审核流接口，对 Task 状态**无效**（返回 200 但什么都不做）
-- 不带 `User-Agent` 时登录失败只返回 `code:500, msg:null`，看不到原因
-- 内网地址要走 `agent: false` 绕过系统代理
+  此命令整体替换该插件的 options（不影响其它配置）；配过 host 等其它项的要一起写进 JSON。
+- **v2.0.0 升级**：v2.0.0 有凭据读不到的 bug，执行 `magpie plugin update` 升到 v2.0.1。
 
 ## 开发
 
-```bash
-node test/e2e.mjs   # 端到端：建测试缺陷 → 完整流转 → 删除
-```
-
-e2e 会在内部系统建一条标题带 `【MCP写接口验证-可删除】` 的缺陷，跑完全部流程后删除。
+- 全链路回归：`node test/full-chain.mjs`（前提：插件已配好凭据并登录过）。走与 agent 相同的 MCP 通道，自建自删带【MCP写接口验证-可删除】标记的测试缺陷，覆盖 建→展示→改状态(预览→确认)→带图日志→待验证→关闭→删除，不碰真实数据。
+- 接口备忘（实测）：登录 `POST /signin_vue`（token 在响应顶层，必须带 User-Agent）；保存必须 multipart；改状态走 `Task/Task_Log/Save` + taskstatus（`SubmitCheck` 无效）；日志列表接口忽略筛选参数只能翻页找；内网请求 `agent: false` 绕过系统代理。详见 `plugin/client.mjs` 头注释。
