@@ -1,20 +1,16 @@
 // 端到端：通过插件工具层完成"建 → 展示 → 记日志 → 改状态(预览→确认) → 删除"。
 // 验证的是最终产品，不是 client 内部。全程 try/finally 清理。
-// 需要同目录上有 config.json（含 token）或设 YTXD_TOKEN 环境变量。
 import fs from 'node:fs';
 import { YtxdTools } from '../plugin/index.mjs';
 import { YtxdClient } from '../plugin/client.mjs';
 
-const cfgPath = new URL('../config.json', import.meta.url);
-const cfg = fs.existsSync(cfgPath)
-  ? JSON.parse(fs.readFileSync(cfgPath, 'utf8').replace(/^\uFEFF/, ''))
-  : { token: process.env.YTXD_TOKEN || '' };
+const cfg = JSON.parse(fs.readFileSync(new URL('../config.json', import.meta.url), 'utf8').replace(/^\uFEFF/, ''));
 const MARK = '【MCP写接口验证-可删除】';
 let failures = 0;
 const check = (l, ok, d) => { if (!ok) failures++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${l}${d ? ` — ${d}` : ''}`); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const { tool } = await YtxdTools({ token: cfg.token, host: '192.1.1.176', fallbackHost: '82.156.0.139' });
+const { tool } = await YtxdTools({}, { token: cfg.token, host: '192.1.1.176', fallbackHost: '82.156.0.139' });
 const c = new YtxdClient({ token: cfg.token }); // 只用于建/删测试数据
 
 let id = null;
@@ -37,6 +33,7 @@ try {
   const pv = await tool.update_workitem_status.execute({ id: Number(id), status: '05', description: '已修复', workHours: 30 });
   check('返回 preview', pv.mode === 'preview', JSON.stringify(pv.willChange));
   await sleep(500);
+  let s = (await tool.get_workitem.execute({ id: Number(id) }));
   const shown2 = await tool.show_workitem.execute({ id: Number(id) });
   check('预览后状态未变', shown2.status === '待处理', shown2.status);
 
@@ -71,7 +68,7 @@ try {
   const shown6 = await tool.show_workitem.execute({ id: Number(id) });
   check('状态 关闭', shown6.status === '关闭', shown6.status);
   console.log('\n完整日志时间线:');
-  for (const l of shown6.logs) console.log(`  ${l.time || ''} ${l.by || ''} [${l.workHours || '-'}min] ${(l.operate || '').slice(0, 40)} ${l.description ? '| ' + l.description.slice(0, 30) : ''} ${l.images?.length ? '| 图片' : ''}`);
+  for (const l of shown6.logs) console.log(`  ${l.time || ''} ${l.by || ''} [${l.workHours || '-'}min] ${(l.operate || '').slice(0, 40)} ${l.description ? '| ' + l.description.slice(0, 30) : ''} ${l.images?.length ? '| 🖼' : ''}`);
 } catch (e) { failures++; console.error('异常:', e.message); }
 finally {
   if (id) {
