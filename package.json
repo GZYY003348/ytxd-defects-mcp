@@ -1,0 +1,24 @@
+{
+  "name": "ytxd-defects-mcp",
+  "version": "2.0.0",
+  "description": "银通先达内部缺陷系统：查项目/缺陷/需求，带确认链的安全写操作（改状态、记日志）。通过 magpie 一键安装。",
+  "type": "module",
+  "main": "./plugin/index.mjs",
+  "files": ["plugin", "README.md", "LICENSE"],
+  "keywords": ["magpie", "magpie-plugin", "magpie-tools", "mcp", "ytxd", "defects", "bug-tracker"],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GZYY003348/ytxd-defects-mcp.git"
+  },
+  "engines": { "node": ">=18" },
+  "magpie": {
+    "options": {
+      "username": { "title": "账号", "type": "string", "description": "内部缺陷系统的登录账号（姓名）" },
+      "password": { "title": "密码", "type": "password", "description": "内部缺陷系统的登录密码" },
+      "token": { "title": "token（可选）", "type": "string", "description": "直接用 token 时不填账号密码。会过期，推荐用账号密码" },
+      "host": { "title": "主地址", "type": "string", "default": "192.1.1.176", "description": "内网地址" },
+      "fallbackHost": { "title": "备用地址", "type": "string", "default": "82.156.0.139", "description": "公网地址，主地址连不上时自动切换" }
+    }
+  }
+}

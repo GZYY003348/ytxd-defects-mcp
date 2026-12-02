@@ -1,0 +1,9 @@
+{
+  "host": "192.1.1.176",
+  "port": 8031,
+  "fallbackHost": "82.156.0.139",
+  "fallbackPort": 8031,
+  "token": "在此填入内部系统 getSysUser 的 token 值",
+  "username": "",
+  "password": ""
+}
