@@ -79,8 +79,8 @@ async function readImage(src) {
   return { buffer: fs.readFileSync(p), mime, filename: path.basename(p) };
 }
 
-/** 构造工具集。options 来自 magpie 插件设置。 */
-export const YtxdTools = async (options = {}) => {
+/** 构造工具集。magpie 调插件工厂时传 (input, options)，凭据在第二个参数里。 */
+export const YtxdTools = async (_input = {}, options = {}) => {
   const client = new YtxdClient({
     host: options.host || undefined,
     port: options.port || undefined,
