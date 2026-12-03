@@ -1,9 +1,13 @@
 {
   "name": "ytxd-defects-mcp",
-  "version": "2.0.1",
+  "version": "2.2.0",
   "description": "银通先达内部缺陷系统：查项目/缺陷/需求，带确认链的安全写操作（改状态、记日志）。通过 magpie 一键安装。",
   "type": "module",
   "main": "./plugin/index.mjs",
+  "scripts": {
+    "test": "node --test test/unit.mjs",
+    "test:e2e": "node test/e2e.mjs"
+  },
   "files": ["plugin", "README.md", "LICENSE"],
   "keywords": ["magpie", "magpie-plugin", "magpie-tools", "mcp", "ytxd", "defects", "bug-tracker"],
   "license": "MIT",
