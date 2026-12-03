@@ -41,6 +41,24 @@ function isEndpointFailure(error) {
     /ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ETIMEDOUT|ECONNRESET|请求超时|socket hang up/i.test(m);
 }
 
+// keep-alive：同一 host 复用 TCP 连接，省掉每次请求的握手（内网实测每请求可省几十 ms）。
+const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 16 });
+const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 16 });
+
+/** 有界并发 map：最多 limit 个同时在跑，结果按输入顺序返回。 */
+export async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i], i);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
 export class YtxdClient {
   /**
    * @param {{host?:string, port?:number, fallbackHost?:string|null, fallbackPort?:number,
@@ -51,8 +69,8 @@ export class YtxdClient {
     const port = Number(o.port || DEFAULT_PORT);
     this.endpoints.push({ host: o.host || DEFAULT_HOST, port, baseUrl: `http://${o.host || DEFAULT_HOST}:${port}/nbglxt` });
     const fb = o.fallbackHost === undefined ? FALLBACK_HOST : o.fallbackHost;
-    if (fb && fb !== this.endpoints[0].host) {
-      const fp = Number(o.fallbackPort || DEFAULT_PORT);
+    const fp = Number(o.fallbackPort || DEFAULT_PORT);
+    if (fb && (fb !== this.endpoints[0].host || fp !== this.endpoints[0].port)) {
       this.endpoints.push({ host: fb, port: fp, baseUrl: `http://${fb}:${fp}/nbglxt` });
     }
     this.activeIndex = 0;
@@ -62,6 +80,8 @@ export class YtxdClient {
     this.timeoutMs = Number(o.timeoutMs || 30000);
     this.cacheFile = o.cacheFile || null;
     this._loginPromise = null;
+    this._userPromise = null; // currentUser 进程内缓存（登录身份不会变）
+    this._listMeta = null;    // asc 端 minId 分页元数据；业务行不缓存，避免状态陈旧
   }
   get baseUrl() { return this.endpoints[this.activeIndex].baseUrl; }
   get host() { return this.endpoints[this.activeIndex].host; }
@@ -80,12 +100,28 @@ export class YtxdClient {
     this._loginPromise = (async () => {
       const cached = this.#readCache();
       if (cached) { this.token = cached.token; return this.token; }
-      const auth = await this.login(this.username, this.password);
-      this.token = auth.token;
-      this.#writeCache(auth);
-      return this.token;
+      return this.#freshLogin();
     })().finally(() => { this._loginPromise = null; });
     return this._loginPromise;
+  }
+
+  /** 强制重新登录（跳过缓存）。401 自愈也走这里。 */
+  async #freshLogin() {
+    const auth = await this.login(this.username, this.password);
+    this.token = auth.token;
+    this._userPromise = null;
+    this._listMeta = null;
+    this.#writeCache(auth);
+    return this.token;
+  }
+
+  /** 丢弃当前 token（内存 + 缓存文件），下次 ensureToken 会重登。 */
+  #invalidateToken() {
+    this.token = '';
+    this._userPromise = null;
+    this._listMeta = null;
+    if (!this.cacheFile) return;
+    try { fs.unlinkSync(this.cacheFile); } catch { /* 不存在就算了 */ }
   }
 
   #readCache() {
@@ -104,14 +140,33 @@ export class YtxdClient {
     } catch { /* 缓存失败不影响使用 */ }
   }
 
-  /** 请求，带地址故障切换。 */
+  /** 请求，带地址故障切换 + 401 自动重登（有账号密码时自愈，调用方无感知）。 */
   async request(path, options = {}) {
     let lastError;
+    // 本次调用的 endpoint 前进状态必须是局部变量：并发请求不能互相改写同一次重试序列。
+    let index = this.activeIndex;
     for (let attempt = 0; attempt < this.endpoints.length; attempt++) {
-      this.activeIndex = (this.activeIndex + attempt) % this.endpoints.length;
+      const endpoint = this.endpoints[index];
+      const sentToken = this.token; // 记录这次实际发出去的 token，供 401 判断是否已被别人刷新
       try {
-        return await this.#requestOnce(path, options);
+        const result = await this.#requestOnce(path, options, endpoint);
+        this.activeIndex = index;
+        return result;
       } catch (error) {
+        // session 过期：丢弃死 token，用账号密码重登后重试一次。
+        // 并发下多个请求同时 401：第一个发起重登；其余等同一个 loginPromise，完成后统一用新 token 重试。
+        if (error?.code === 'SESSION_EXPIRED' && this.username && this.password && !options._retriedAuth) {
+          let lp = this._loginPromise;
+          if (!lp && this.token === sentToken) {
+            this.#invalidateToken();
+            lp = this.#freshLogin().finally(() => { if (this._loginPromise === lp) this._loginPromise = null; });
+            this._loginPromise = lp;
+          }
+          if (lp) await lp.catch(() => {});
+          if (this.token && this.token !== sentToken) {
+            return this.request(path, { ...options, _retriedAuth: true });
+          }
+        }
         lastError = error;
         if (!isEndpointFailure(error) || attempt === this.endpoints.length - 1) {
           if (isEndpointFailure(error) && this.endpoints.length > 1) {
@@ -119,13 +174,14 @@ export class YtxdClient {
           }
           throw error;
         }
+        index = (index + 1) % this.endpoints.length;
       }
     }
     throw lastError;
   }
 
-  async #requestOnce(path, { method = 'GET', query = {}, body = null, raw = false, rawResponse = false, multipart = false } = {}) {
-    const url = new URL(this.baseUrl + path);
+  async #requestOnce(path, { method = 'GET', query = {}, body = null, raw = false, rawResponse = false, multipart = false, headers: extraHeaders = {} } = {}, endpoint = this.endpoints[this.activeIndex]) {
+    const url = new URL(endpoint.baseUrl + path);
     for (const [k, v] of Object.entries(query)) {
       if (v === undefined || v === null || v === '') continue;
       url.searchParams.set(k, String(v));
@@ -133,14 +189,18 @@ export class YtxdClient {
     const headers = {
       Accept: 'application/json, text/plain, */*',
       'User-Agent': 'ytxd-defects-mcp/1.0',
-      Referer: `http://${this.host}:${this.port}/`,
+      Referer: `http://${endpoint.host}:${endpoint.port}/`,
+      ...extraHeaders,
     };
     if (this.token) headers.token = this.token;
 
     let payload = null;
     if (body !== null) {
-      if (multipart) {
-        const boundary = '----ytxd' + Date.now();
+      if (multipart && Buffer.isBuffer(body)) {
+        // 上传已经按 multipart 组好二进制内容，不能转成表单字符串。
+        payload = body;
+      } else if (multipart) {
+        const boundary = '----ytxd' + Date.now() + Math.random().toString(16).slice(2);
         const parts = [];
         for (const [k, v] of Object.entries(body)) {
           if (v === undefined || v === null) continue;
@@ -163,7 +223,7 @@ export class YtxdClient {
     return new Promise((resolve, reject) => {
       const transport = url.protocol === 'https:' ? https : http;
       const req = transport.request(
-        { protocol: url.protocol, hostname: url.hostname, port: url.port, path: url.pathname + url.search, method, headers, agent: false },
+        { protocol: url.protocol, hostname: url.hostname, port: url.port, path: url.pathname + url.search, method, headers, agent: url.protocol === 'https:' ? httpsAgent : httpAgent },
         (res) => {
           const chunks = [];
           res.on('data', (c) => chunks.push(c));
@@ -177,9 +237,11 @@ export class YtxdClient {
             if (json && json.code !== undefined && json.code !== 200) {
               if (rawResponse) { json.headers = res.headers; return resolve(json); }
               if (json.code === 401) {
-                return reject(new Error(
-                  '内部系统 session 已过期（token 失效）。若用的是 username/password 模式，删掉 .token-cache.json 会自动重登；' +
-                  '若用的是 token，请重新登录内部系统取新的 token。'));
+                const err = new Error(
+                  '内部系统 session 已过期（token 失效）。若用的是 username/password 模式会自动重登；' +
+                  '若只配了 token，请重新登录内部系统取新的 token。');
+                err.code = 'SESSION_EXPIRED';
+                return reject(err);
               }
               return reject(new Error(`后端返回 ${json.code}: ${json.msg || '(无消息)'}`));
             }
@@ -212,31 +274,31 @@ export class YtxdClient {
   }
 
   /**
-   * 处理日志。后端 GetList 忽略所有按 taskid 的筛选参数，只能按 id 倒序翻页找。
-   * taskid 与日志 id 大体同向增长：翻到某页的最小 taskid 远小于目标就停。
-   * 近期缺陷（绝大多数场景）1~2 页就命中；很老的缺陷可能翻不到，返回 found=false 让调用方知情。
+   * 处理日志。后端 GetList 忽略所有按 taskid 的筛选参数（实测），只能按 id 倒序翻页找。
+   * 页间并发预取（3 页一批），扫描到空页或 maxPages 为止。
+   * 达到页数上限时 complete=false；找到一条日志不代表更早日志也已完整。
    */
   async logs(taskId, { maxPages = 6, pageSize = 500 } = {}) {
-    const T = Number(taskId);
     const found = [];
     let pagesUsed = 0;
-    for (let page = 1; page <= maxPages; page++) {
-      const r = await this.request('/Task/Task_Log/GetList', {
-        method: 'POST', body: { page, rows: pageSize, sort: 'id', order: 'desc' },
-      });
-      const rows = r?.data?.data || [];
-      pagesUsed = page;
-      if (!rows.length) break;
-      for (const x of rows) if (String(x.taskid) === String(taskId)) found.push(x);
-      const tids = rows.map((x) => Number(x.taskid)).filter(Number.isFinite);
-      const pageMin = tids.length ? Math.min(...tids) : Infinity;
-      // 这一页最小的 taskid 已经明显小于目标 → 后面不会有
-      if (pageMin < T * 0.6) break;
+    let exhausted = false;
+    const fetchPage = (page) => this.request('/Task/Task_Log/GetList', {
+      method: 'POST', body: { page, rows: pageSize, sort: 'id', order: 'desc' },
+    }).then((r) => ({ page, rows: r?.data?.data || [] }));
+
+    for (let start = 1; start <= maxPages && !exhausted; start += 3) {
+      const pages = [];
+      for (let p = start; p < start + 3 && p <= maxPages; p++) pages.push(p);
+      const results = await Promise.all(pages.map(fetchPage));
+      for (const { page, rows } of results) {
+        pagesUsed = Math.max(pagesUsed, page);
+        if (!rows.length) { exhausted = true; continue; }
+        for (const x of rows) if (String(x.taskid) === String(taskId)) found.push(x);
+      }
     }
-    found.sort((a, b) => String(a.id).localeCompare(String(b.id)));
-    // 没找到且没翻完，说明可能在更早的页；翻完了还没找到就是真没有
-    const exhausted = pagesUsed < maxPages;
-    return { rows: found, complete: found.length > 0 || exhausted, pagesUsed };
+    found.sort((a, b) => Number(a.id) - Number(b.id));
+    // taskid 与日志 id 不是严格同序，找到一条不能证明更早日志也已扫完。
+    return { rows: found, complete: exhausted, pagesUsed };
   }
 
   async detail(id) {
@@ -257,17 +319,59 @@ export class YtxdClient {
 
   /** 列表接口里的那一行（含状态/处理结果/关闭标记，View_PC 没有这些）。 */
   async listRow(id) {
-    // 按 id 倒序翻页找；老缺陷最多翻几页
-    for (let page = 1; page <= 5; page++) {
+    // 后端不支持按 id 过滤（实测 searchid/id/searchtaskid 都被忽略），但 sort/order 生效。
+    // 策略：desc 首页（新单直达）→ asc 首页（老单直达）→ 按有序页区间二分查找。
+    const T = Number(id);
+    if (!Number.isFinite(T)) return null;
+    const fetchPage = async (page, order) => {
       const r = await this.request('/Task/Task/GetList', {
-        method: 'POST', body: { page, rows: 200, listview: 'Task_MyList', sort: 'id', order: 'desc' },
+        method: 'POST', body: { page, rows: 200, listview: 'Task_MyList', sort: 'id', order },
       });
-      const rows = r?.data?.data || [];
-      if (!rows.length) break;
-      const hit = rows.find((x) => String(x.id) === String(id));
+      return { rows: r?.data?.data || [], total: Number(r?.data?.total ?? 0) };
+    };
+
+    // desc 首页永远现拉：新单和最新状态都在这一页，不能吃缓存。
+    const now = Date.now();
+    const desc = await fetchPage(1, 'desc');
+    if (!desc.rows.length) return null;
+    const hitD = desc.rows.find((x) => Number(x.id) === T);
+    if (hitD) return hitD;
+    const maxId = Number(desc.rows[0]?.id);
+    const lastPage = Math.max(1, Math.ceil(desc.total / 200));
+    const descMin = Number(desc.rows[desc.rows.length - 1]?.id);
+    if (T > maxId) {
+      // 比列表最新 id 还大：可能是刚建/刚改还没入索引（实测有短暂延迟），等一下再试一次
+      await new Promise((r) => setTimeout(r, 800));
+      const again = await fetchPage(1, 'desc');
+      return again.rows.find((x) => Number(x.id) === T) || null;
+    }
+    if (lastPage === 1 || (Number.isFinite(descMin) && T >= descMin)) return null;
+
+    // asc 首页必须现取，状态可能刚变化；只缓存 minId 这种分页元数据，不缓存业务行。
+    const asc = await fetchPage(1, 'asc');
+    const minId = Number(asc.rows[0]?.id ?? descMin);
+    this._listMeta = { at: now, minId };
+    const hitA = asc.rows.find((x) => Number(x.id) === T);
+    if (hitA) return hitA;
+    if (T < minId) return null;
+    const ascMax = Number(asc.rows[asc.rows.length - 1]?.id);
+    if (Number.isFinite(ascMax) && T <= ascMax) return null; // 在 asc 首页区间内却没命中 → 不存在
+
+    // 每页都是降序区间，按页码二分；不依赖 id 均匀分布，也不会漏掉偏移较大的中间段。
+    let low = 2;
+    let high = lastPage;
+    while (low <= high) {
+      const page = Math.floor((low + high) / 2);
+      const { rows } = await fetchPage(page, 'desc');
+      if (!rows.length) return null;
+      const hit = rows.find((x) => Number(x.id) === T);
       if (hit) return hit;
-      const minId = Math.min(...rows.map((x) => Number(x.id)).filter(Number.isFinite));
-      if (minId < Number(id)) break;
+      const pMax = Number(rows[0]?.id);
+      const pMin = Number(rows[rows.length - 1]?.id);
+      if (!Number.isFinite(pMax) || !Number.isFinite(pMin)) return null;
+      if (T > pMax) high = page - 1;
+      else if (T < pMin) low = page + 1;
+      else return null; // 落在本页区间内却没命中 → 不存在
     }
     return null;
   }
@@ -330,51 +434,34 @@ export class YtxdClient {
    * 后端按 isimage 区分：true 走图片路径（返回 /nbglxt/file/UpFile/...），不传只允许 pdf。
    */
   async upload(filename, buffer, mime = 'application/octet-stream', { isimage = true } = {}) {
-    const boundary = '----ytxdup' + Date.now();
+    const boundary = '----ytxdup' + Date.now() + Math.random().toString(16).slice(2);
+    const safeFilename = String(filename || 'file').replace(/["\r\n]/g, '_');
     const parts = [];
     if (isimage) {
       parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="isimage"\r\n\r\ntrue\r\n`));
     }
     parts.push(Buffer.from(
-      `--${boundary}\r\nContent-Disposition: form-data; name="files"; filename="${filename}"\r\nContent-Type: ${mime}\r\n\r\n`,
+      `--${boundary}\r\nContent-Disposition: form-data; name="files"; filename="${safeFilename}"\r\nContent-Type: ${mime}\r\n\r\n`,
     ));
     parts.push(buffer);
     parts.push(Buffer.from(`\r\n--${boundary}--\r\n`));
     const payload = Buffer.concat(parts);
-    return new Promise((resolve, reject) => {
-      const url = new URL(this.baseUrl + '/Common/UpFile');
-      const headers = {
-        'Content-Type': `multipart/form-data; boundary=${boundary}`,
-        'Content-Length': payload.length,
-        token: this.token,
-        'User-Agent': 'ytxd-defects-mcp/1.0',
-      };
-      const req = http.request({ hostname: url.hostname, port: url.port, path: url.pathname, method: 'POST', headers, agent: false }, (res) => {
-        let b = '';
-        res.on('data', (c) => (b += c));
-        res.on('end', () => {
-          try {
-            const j = JSON.parse(b);
-            // 实测形态：{ code:200, data:[{ url:"/UpFile/Video/xxx.png", ... }] }
-            // 前端拼法："/nbglxt/file" + data[0].url
-            const d = j?.data;
-            let url = null;
-            if (Array.isArray(d) && d.length) {
-              const f = d[0];
-              const rel = typeof f === 'string' ? f : (f.url || f.path || null);
-              if (rel) url = rel.startsWith('/nbglxt/') ? rel : `/nbglxt/file${rel.startsWith('/') ? '' : '/'}${rel}`;
-            } else if (typeof d === 'string') {
-              url = d.startsWith('/nbglxt/') ? d : `/nbglxt/file${d.startsWith('/') ? '' : '/'}${d}`;
-            }
-            resolve({ code: j.code, msg: j.msg, url, raw: d });
-          } catch { reject(new Error(`上传响应不是 JSON: ${b.slice(0, 200)}`)); }
-        });
-      });
-      req.setTimeout(this.timeoutMs, () => req.destroy(new Error('上传超时')));
-      req.on('error', reject);
-      req.write(payload);
-      req.end();
+    const j = await this.request('/Common/UpFile', {
+      method: 'POST', body: payload, multipart: true,
+      headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
     });
+    // 实测形态：{ code:200, data:[{ url:"/UpFile/Video/xxx.png", ... }] }
+    // 前端拼法："/nbglxt/file" + data[0].url
+    const d = j?.data;
+    let url = null;
+    if (Array.isArray(d) && d.length) {
+      const f = d[0];
+      const rel = typeof f === 'string' ? f : (f.url || f.path || null);
+      if (rel) url = rel.startsWith('/nbglxt/') ? rel : `/nbglxt/file${rel.startsWith('/') ? '' : '/'}${rel}`;
+    } else if (typeof d === 'string') {
+      url = d.startsWith('/nbglxt/') ? d : `/nbglxt/file${d.startsWith('/') ? '' : '/'}${d}`;
+    }
+    return { code: j.code, msg: j.msg, url, raw: d };
   }
 
   async codeItems(codeid) {
@@ -391,7 +478,12 @@ export class YtxdClient {
   }
 
   async currentUser() {
-    const r = await this.request('/getSysUser', { query: { roleType: '', SystemStyleType: '01' } });
-    return r?.data ?? {};
+    // 登录身份进程内不变，缓存住；重登时会被清掉。
+    if (!this._userPromise) {
+      this._userPromise = this.request('/getSysUser', { query: { roleType: '', SystemStyleType: '01' } })
+        .then((r) => r?.data ?? {})
+        .catch((e) => { this._userPromise = null; throw e; });
+    }
+    return this._userPromise;
   }
 }
