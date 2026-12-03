@@ -9,17 +9,19 @@
 //   写    show_workitem / add_workitem_log / update_workitem_status / update_workitem
 //
 // 写工具都带 confirmed 参数（默认 false）：不带 true 时不执行，只返回变更预览。
-// 这是工具层的硬拦截，AI 绕不过去。
+// confirmed 是显式调用约束，不能替代宿主或用户的真实授权。
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { YtxdClient, WORKITEM_TYPES, STATUS, RESULT } from './client.mjs';
+import { YtxdClient, WORKITEM_TYPES, STATUS, RESULT, mapLimit } from './client.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CACHE_FILE = path.join(__dirname, '..', '.token-cache.json');
 
-/** 改缺陷时 AI 必须遵守的工作流，写进 show_workitem 的描述里让 AI 每次都看到。 */
+const WORKITEM_EDIT_FIELDS = new Set(['name', 'priority', 'severity', 'expectedtime', 'functionalmodule']);
+
+/** 处理缺陷时建议的工作流；只提供提示，不判断 Agent 是否存在或已注册。 */
 const WORKFLOW = [
   '处理一条缺陷/需求时，严格按以下顺序，每一步问完都等使用者回答，不要自作主张往下走：',
   '1. 先调 show_workitem 把这条原原本本展示给使用者（标题、描述、附件、处理日志），确认改的是哪条。',
@@ -34,6 +36,15 @@ const WORKFLOW = [
   '   把预览给使用者看，再调 update_workitem_status(confirmed: true) 真正执行。',
   '5. 最后问一句：「要不要在处理日志里记一笔本次改动？」要的话同样先预览再执行。',
 ].join('\n');
+
+function validateWorkItemChanges(changes) {
+  if (!changes || typeof changes !== 'object' || Array.isArray(changes) || !Object.keys(changes).length) {
+    throw new Error('changes 至少要包含一个待修改字段');
+  }
+  const invalid = Object.keys(changes).filter((key) => !WORKITEM_EDIT_FIELDS.has(key));
+  if (invalid.length) throw new Error(`不支持的字段: ${invalid.join(', ')}；可用字段: ${[...WORKITEM_EDIT_FIELDS].join(', ')}`);
+  return changes;
+}
 
 /** 从 HTML 描述里抽纯文本和图片。 */
 function parseRichText(html) {
@@ -215,12 +226,12 @@ export const YtxdTools = async (_input = {}, options = {}) => {
         args: { type: 'object', properties: {} },
         async execute() {
           const c = await ready();
-          const out = {};
-          for (const [k, id] of Object.entries({ status: 'TL', result: 'TM', severity: 'TW', problemSource: 'TT' })) {
-            try { out[k] = (await c.codeItems(id)).map((x) => ({ code: x.code, label: x.description })); }
-            catch (e) { out[k] = { error: e.message }; }
-          }
-          return out;
+          const entries = Object.entries({ status: 'TL', result: 'TM', severity: 'TW', problemSource: 'TT' });
+          const results = await Promise.all(entries.map(async ([k, id]) => {
+            try { return [k, (await c.codeItems(id)).map((x) => ({ code: x.code, label: x.description }))]; }
+            catch (e) { return [k, { error: e.message }]; }
+          }));
+          return Object.fromEntries(results);
         },
       },
 
@@ -251,25 +262,34 @@ export const YtxdTools = async (_input = {}, options = {}) => {
         },
         async execute(args) {
           const c = await ready();
-          const user = await c.currentUser();
-          const counts = {};
-          for (const [code, label] of Object.entries(WORKITEM_TYPES)) {
-            counts[label] = (await c.list('Task', 'Task', { page: 1, rows: 1, type: code })).total;
-          }
+          const [user, countEntries, projectsRes] = await Promise.all([
+            c.currentUser(),
+            Promise.all(Object.entries(WORKITEM_TYPES).map(async ([code, label]) =>
+              [label, (await c.list('Task', 'Task', { page: 1, rows: 1, type: code })).total])),
+            args.includeProjectBreakdown !== false
+              ? c.list('Project', 'Project', { page: 1, rows: 200, listview: 'Project_MyList' })
+              : Promise.resolve(null),
+          ]);
           const info = {
             endpoint: c.baseUrl, endpoints: c.endpointList, authenticated: true,
             user: { name: user.truename || null, roles: (user.roles || []).map((r) => r.name || r.code), loginTime: user.loginTime || null },
-            counts,
+            counts: Object.fromEntries(countEntries),
           };
-          if (args.includeProjectBreakdown !== false) {
-            const { rows: projects } = await c.list('Project', 'Project', { page: 1, rows: 200, listview: 'Project_MyList' });
-            info.projectBreakdown = [];
-            for (const p of projects) {
-              const d = (await c.list('Task', 'Task', { page: 1, rows: 1, projid: p.projid, type: '02' })).total;
-              const r = (await c.list('Task', 'Task', { page: 1, rows: 1, projid: p.projid, type: '03' })).total;
-              info.projectBreakdown.push({ projectId: p.projid, name: p.projname, defects: d, demands: r });
+          if (projectsRes) {
+            // 每个项目两条计数（缺陷/需求），有界并发 8，避免串行几十秒
+            const jobs = [];
+            for (const p of projectsRes.rows) {
+              jobs.push({ p, kind: 'defects', type: '02' });
+              jobs.push({ p, kind: 'demands', type: '03' });
             }
-            info.projectBreakdown.sort((a, b) => b.defects - a.defects);
+            const totals = await mapLimit(jobs, 8, (j) =>
+              c.list('Task', 'Task', { page: 1, rows: 1, projid: j.p.projid, type: j.type }).then((r) => r.total));
+            const byProj = new Map();
+            jobs.forEach((j, i) => {
+              if (!byProj.has(j.p.projid)) byProj.set(j.p.projid, { projectId: j.p.projid, name: j.p.projname, defects: 0, demands: 0 });
+              byProj.get(j.p.projid)[j.kind] = totals[i];
+            });
+            info.projectBreakdown = [...byProj.values()].sort((a, b) => b.defects - a.defects);
           }
           return info;
         },
@@ -279,7 +299,7 @@ export const YtxdTools = async (_input = {}, options = {}) => {
       show_workitem: {
         description:
           '【处理一条缺陷/需求时的第一步】把这条工作项原原本本呈现给使用者：标题、描述全文、所有附件图片（列出路径，可用 download_attachment 查看）、' +
-          '完整处理日志时间线。不改任何数据。\n\n' + WORKFLOW,
+          '处理日志及完整性标记。不改任何数据。\n\n' + WORKFLOW,
         args: {
           type: 'object',
           properties: { id: { type: 'number', description: '工作项 id' } },
@@ -287,12 +307,17 @@ export const YtxdTools = async (_input = {}, options = {}) => {
         },
         async execute(args) {
           const c = await ready();
-          const f = await c.detail(args.id);
+          // 详情 / 列表行(状态等) / 日志 三路互不依赖，并发取
+          const [f, metaRow, logsRes] = await Promise.all([
+            c.detail(args.id),
+            c.listRow(args.id),
+            c.logs(args.id),
+          ]);
           const v = (k) => f[k]?.value ?? '';
           const parsed = parseRichText(v('description'));
           // 状态/处理结果/关闭标记不在 View_PC 里，从列表接口取
-          const meta = (await c.listRow(args.id)) || {};
-          const { rows: logs, complete } = await c.logs(args.id);
+          const meta = metaRow || {};
+          const { rows: logs, complete } = logsRes;
           return {
             id: args.id,
             taskNo: v('taskno') || meta.taskno || null,
@@ -320,7 +345,7 @@ export const YtxdTools = async (_input = {}, options = {}) => {
               images: parseRichText(l.description).images.filter((u) => u && !u.startsWith('data:')),
             })),
             logsComplete: complete,
-            logsNote: complete ? undefined : '日志较多，只翻了最近几页没找到这条；它可能是很老的缺陷。',
+            logsNote: complete ? undefined : `只扫描了日志列表最近 ${logsRes.pagesUsed} 页，更早日志可能未包含。`,
             reminder: '已展示完毕。接下来按工作流：改代码 → 一次性问「要不要测试」「要不要验证结果」→ 等使用者回答。',
           };
         },
@@ -399,8 +424,19 @@ export const YtxdTools = async (_input = {}, options = {}) => {
             const r = await c.changeStatus(a.id, a.status, {
               result: a.result, description: a.description || '', workhours: a.workHours ?? '', submitman: me.userId,
             });
-            if (a.ownerId) await c.save(a.id, { userid: String(a.ownerId) });
-            return { saved: r?.code === 200, status: STATUS[a.status] || a.status, response: r };
+            const result = { saved: r?.code === 200, status: STATUS[a.status] || a.status, response: r };
+            if (a.ownerId) {
+              try {
+                const ownerResponse = await c.save(a.id, { userid: String(a.ownerId) });
+                result.ownerSaved = ownerResponse?.code === 200;
+                result.ownerResponse = ownerResponse;
+              } catch (error) {
+                result.ownerSaved = false;
+                result.ownerError = error.message;
+              }
+              result.partial = result.saved && !result.ownerSaved;
+            }
+            return result;
           },
         ),
       },
@@ -423,11 +459,12 @@ export const YtxdTools = async (_input = {}, options = {}) => {
         },
         execute: gated(
           'update_workitem',
-          (a) => ({ id: a.id, willChange: a.changes }),
+          (a) => ({ id: a.id, willChange: validateWorkItemChanges(a.changes) }),
           async (a) => {
+            const changes = validateWorkItemChanges(a.changes);
             const c = await ready();
-            const r = await c.save(a.id, a.changes);
-            return { saved: r?.code === 200, changes: a.changes, response: r };
+            const r = await c.save(a.id, changes);
+            return { saved: r?.code === 200, changes, response: r };
           },
         ),
       },
